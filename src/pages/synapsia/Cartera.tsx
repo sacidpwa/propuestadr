@@ -22,6 +22,7 @@ import { es } from "date-fns/locale";
 interface Fee {
   id: string; patient_name: string; amount: number; recurrence: string;
   start_date: string; next_due_date: string; is_active: boolean; notes: string | null;
+  paused_by_discharge?: boolean;
 }
 
 export default function Cartera() {
@@ -174,6 +175,7 @@ export default function Cartera() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <Badge variant="outline" className="capitalize">{f.recurrence}</Badge>
                       {!f.is_active && <Badge variant="secondary">Inactiva</Badge>}
+                      {f.paused_by_discharge && <Badge variant="outline" className="bg-amber-100 text-amber-800">Pausada por baja</Badge>}
                       {isOverdue && <Badge variant="destructive" className="flex items-center gap-1"><AlertCircle className="w-3 h-3" /> Vencida hace {Math.abs(days)} días</Badge>}
                     </div>
                     <p className="font-medium mt-1">{f.patient_name}</p>

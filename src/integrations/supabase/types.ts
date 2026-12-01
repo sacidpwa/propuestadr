@@ -157,6 +157,7 @@ export type Database = {
           notes: string | null
           patient_id: string | null
           patient_name: string
+          paused_by_discharge: boolean
           recurrence: Database["public"]["Enums"]["fee_recurrence"]
           start_date: string
           updated_at: string
@@ -172,6 +173,7 @@ export type Database = {
           notes?: string | null
           patient_id?: string | null
           patient_name: string
+          paused_by_discharge?: boolean
           recurrence?: Database["public"]["Enums"]["fee_recurrence"]
           start_date?: string
           updated_at?: string
@@ -187,6 +189,7 @@ export type Database = {
           notes?: string | null
           patient_id?: string | null
           patient_name?: string
+          paused_by_discharge?: boolean
           recurrence?: Database["public"]["Enums"]["fee_recurrence"]
           start_date?: string
           updated_at?: string
@@ -1082,6 +1085,7 @@ export type Database = {
           full_name: string
           health_unit_id: string | null
           id: string
+          is_active: boolean
           notes: string | null
           phone: string | null
           quote_id: string | null
@@ -1094,6 +1098,7 @@ export type Database = {
           full_name: string
           health_unit_id?: string | null
           id?: string
+          is_active?: boolean
           notes?: string | null
           phone?: string | null
           quote_id?: string | null
@@ -1106,6 +1111,7 @@ export type Database = {
           full_name?: string
           health_unit_id?: string | null
           id?: string
+          is_active?: boolean
           notes?: string | null
           phone?: string | null
           quote_id?: string | null

@@ -8,13 +8,14 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
-import { ArrowLeft, Brain, FileText, Loader2, LogOut, Pencil, Search, UserPlus } from "lucide-react";
+import { ArrowLeft, Brain, FileText, Loader2, LogOut, Pencil, Search, UserPlus, DoorOpen } from "lucide-react";
 import NavigationDropdown from "@/components/synapsia/NavigationDropdown";
 
-interface Patient { id: string; full_name: string; phone: string | null; email: string | null; date_of_birth: string | null; health_unit_id: string | null; health_unit_name?: string; }
+interface Patient { id: string; full_name: string; phone: string | null; email: string | null; date_of_birth: string | null; health_unit_id: string | null; is_active: boolean; health_unit_name?: string; }
 interface HealthUnit { id: string; name: string; }
 interface Quote { id: string; quote_number: string; client_name: string; resident_name: string | null; service_type: string; base_monthly_price: number; }
 
@@ -40,7 +41,7 @@ export default function Patients() {
   const fetchPatients = async () => {
     const { data } = await supabase
       .from("patients")
-      .select("id, full_name, phone, email, date_of_birth, health_unit_id")
+      .select("id, full_name, phone, email, date_of_birth, health_unit_id, is_active")
       .order("full_name");
     setPatients((data as any) || []);
   };
@@ -225,18 +226,28 @@ export default function Patients() {
           <CardHeader className="pb-3"><CardTitle className="text-base">Listado</CardTitle></CardHeader>
           <CardContent className="p-0">
             <Table>
-              <TableHeader><TableRow><TableHead>Nombre</TableHead><TableHead>Complejo</TableHead><TableHead>Teléfono</TableHead><TableHead>Email</TableHead><TableHead className="text-right">Acciones</TableHead></TableRow></TableHeader>
+              <TableHeader><TableRow><TableHead>Nombre</TableHead><TableHead>Complejo</TableHead><TableHead>Estatus</TableHead><TableHead>Teléfono</TableHead><TableHead>Email</TableHead><TableHead className="text-right">Acciones</TableHead></TableRow></TableHeader>
               <TableBody>
                 {filtered.length === 0 ? (
-                  <TableRow><TableCell colSpan={5} className="text-center py-8 text-muted-foreground">Sin resultados</TableCell></TableRow>
+                  <TableRow><TableCell colSpan={6} className="text-center py-8 text-muted-foreground">Sin resultados</TableCell></TableRow>
                 ) : filtered.map(p => (
                   <TableRow key={p.id}>
                     <TableCell className="font-medium">{p.full_name}</TableCell>
                     <TableCell className="text-xs text-muted-foreground">{getHealthUnitName(p.health_unit_id)}</TableCell>
+                    <TableCell>
+                      <Badge variant={p.is_active ? "secondary" : "outline"} className={p.is_active ? "bg-green-100 text-green-800" : "bg-amber-100 text-amber-800"}>
+                        {p.is_active ? "Activo" : "Baja"}
+                      </Badge>
+                    </TableCell>
                     <TableCell>{p.phone || "—"}</TableCell>
                     <TableCell>{p.email || "—"}</TableCell>
                     <TableCell className="text-right space-x-2">
                       <Button size="sm" variant="ghost" onClick={() => openEdit(p.id)}><Pencil className="w-3 h-3 mr-1" /> Editar</Button>
+                      {p.health_unit_id && (
+                        <Link to={`/synapsia/unidades/${p.health_unit_id}/paciente/${p.id}?tab=estancias`}>
+                          <Button size="sm" variant="outline"><DoorOpen className="w-3 h-3 mr-1" /> Estancia</Button>
+                        </Link>
+                      )}
                       <Link to={`/synapsia/records/${p.id}`}><Button size="sm" variant="outline"><FileText className="w-3 h-3 mr-1" /> Expediente</Button></Link>
                     </TableCell>
                   </TableRow>

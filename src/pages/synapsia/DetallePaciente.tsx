@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
@@ -14,11 +14,15 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle
 } from "@/components/ui/alert-dialog";
+import {
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle
+} from "@/components/ui/dialog";
 import PinPrompt from "@/components/synapsia/PinPrompt";
 import {
   ArrowLeft, LogOut, Save, Pencil, Phone, Mail, Cake, MapPin,
   DollarSign, Calendar, ShieldAlert, UserCheck, FileText, Plus,
-  History, CreditCard, Download, AlertCircle, Receipt, Check, Trash2
+  History, CreditCard, Download, AlertCircle, Receipt, Check, Trash2,
+  DoorOpen, DoorClosed, RotateCcw, PauseCircle
 } from "lucide-react";
 import synapsiaIcon from "@/assets/synapsia-icon.svg";
 import NavigationDropdown from "@/components/synapsia/NavigationDropdown";
@@ -29,10 +33,12 @@ import { toast } from "@/hooks/use-toast";
 import { format, parseISO } from "date-fns";
 import { es } from "date-fns/locale";
 import { printStatement, downloadStatementPDF } from "@/utils/estadoCuentaPDF";
+import { fmt } from "@/lib/utils";
 
 interface PatientData {
   id: string; full_name: string; phone: string | null; email: string | null;
   date_of_birth: string | null; notes: string | null; health_unit_id: string | null;
+  is_active: boolean; created_at: string | null;
   tutor_name: string; tutor_phone: string; tutor_email: string; tutor_relationship: string;
   address: string; monthly_fee: string; payment_date: string;
   tipo_estancia: string; tipo_pago: string; paga: string;
@@ -54,6 +60,13 @@ interface PatientInvoice {
   quantity: number | null; unit: string | null; unit_price: number | null;
 }
 
+interface PatientStay {
+  id: string; patient_id: string; health_unit_id: string | null;
+  admitted_at: string; discharged_at: string | null;
+  discharge_reason: string | null; notes: string | null;
+  created_at?: string; updated_at?: string;
+}
+
 const UNIT_LOGOS: Record<string, string> = {
   "CT Alcatraces": logoAlcatraces,
   "Senior Living": logoSenior,
@@ -65,10 +78,13 @@ export default function DetallePaciente() {
   const { user, signOut, hasRole } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const [tab, setTab] = useState(searchParams.get("tab") === "nota-venta" ? "nota-venta" : "resumen");
+  const initialTab = searchParams.get("tab") || "";
+  const [tab, setTab] = useState(["resumen", "estado-cuenta", "nota-venta", "historial", "estancias"].includes(initialTab) ? initialTab : "resumen");
   const [unitName, setUnitName] = useState("");
   const [logoDataUrl, setLogoDataUrl] = useState("");
   const [patient, setPatient] = useState<PatientData | null>(null);
+  const [stays, setStays] = useState<PatientStay[]>([]);
+  const [staysError, setStaysError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [pinOpen, setPinOpen] = useState(false);
   const [pinAction, setPinAction] = useState<"edit" | null>(null);
@@ -94,6 +110,19 @@ export default function DetallePaciente() {
   const [invoiceEnd, setInvoiceEnd] = useState(() => format(new Date(), "yyyy-MM-dd"));
   const [invoiceCustomStart, setInvoiceCustomStart] = useState(() => format(new Date(), "yyyy-MM-01"));
   const [invoiceCustomEnd, setInvoiceCustomEnd] = useState(() => format(new Date(), "yyyy-MM-dd"));
+
+  // Estancias / bajas / reingresos
+  const [stayDialogOpen, setStayDialogOpen] = useState(false);
+  const [stayMode, setStayMode] = useState<"baja" | "reingreso" | "editar">("baja");
+  const [editingStay, setEditingStay] = useState<PatientStay | null>(null);
+  const [stayForm, setStayForm] = useState({ admitted_at: "", discharged_at: "", discharge_reason: "", notes: "" });
+  const [savingStay, setSavingStay] = useState(false);
+  const [overrideBalance, setOverrideBalance] = useState(false);
+
+  // Pago directo del adeudo (se registra como ingreso del paciente)
+  const [payOpen, setPayOpen] = useState(false);
+  const [paying, setPaying] = useState(false);
+  const [payForm, setPayForm] = useState({ amount: 0, paid_at: format(new Date(), "yyyy-MM-dd"), method: "transferencia", reference: "", notes: "" });
 
   const [form, setForm] = useState({
     full_name: "", phone: "", email: "", date_of_birth: "", address: "",
@@ -132,6 +161,7 @@ export default function DetallePaciente() {
   useEffect(() => {
     if (!patientId) return;
     loadPatient();
+    loadStays();
     loadServicePrices();
     loadMedicalItems();
     if (unitId) loadUnit();
@@ -142,7 +172,7 @@ export default function DetallePaciente() {
     loadPayments();
     loadIncomeEntries();
     loadInvoices();
-  }, [patientId, patient, tab, periodStart, periodEnd, invoiceStart, invoiceEnd]);
+  }, [patientId, patient]);
 
   async function loadUnit() {
     const { data } = await (supabase.from as any)("health_units").select("name").eq("id", unitId).maybeSingle();
@@ -169,6 +199,7 @@ export default function DetallePaciente() {
     const pd: PatientData = {
       id: p.id, full_name: p.full_name, phone: p.phone, email: p.email,
       date_of_birth: p.date_of_birth, notes: p.notes, health_unit_id: p.health_unit_id,
+      is_active: p.is_active ?? true, created_at: p.created_at || null,
       tutor_name: meta._tutor?.name || "", tutor_phone: meta._tutor?.phone || "",
       tutor_email: meta._tutor?.email || "", tutor_relationship: meta._tutor?.relationship || "",
       address: meta._address || "", monthly_fee: meta._monthly_fee || "",
@@ -188,20 +219,34 @@ export default function DetallePaciente() {
     });
   }
 
+  async function loadStays() {
+    if (!patientId) return;
+    const { data, error } = await (supabase.from as any)("patient_stays")
+      .select("*")
+      .eq("patient_id", patientId)
+      .order("admitted_at", { ascending: true });
+    if (error) {
+      setStaysError(error.message);
+      return;
+    }
+    setStaysError(null);
+    setStays((data as any) || []);
+  }
+
   async function loadPayments() {
     if (!patientId || !patient) return;
     const { data: fees } = await (supabase.from as any)("client_fees")
-      .select("id, amount, patient_name")
-      .eq("health_unit_id", unitId)
-      .or(`patient_id.eq.${patientId},patient_name.ilike.%${patient.full_name}%`);
+      .select("id, amount, patient_name, patient_id")
+      .eq("health_unit_id", unitId);
     if (!fees) return;
-    const feeIds = (fees as any[]).map((f: any) => f.id);
-    if (feeIds.length === 0) return;
+    const nameLower = patient.full_name.toLowerCase();
+    const feeIds = (fees as any[])
+      .filter((f: any) => f.patient_id === patientId || (!f.patient_id && (f.patient_name || "").toLowerCase().includes(nameLower)))
+      .map((f: any) => f.id);
+    if (feeIds.length === 0) { setPayments([]); return; }
     const { data: pmts } = await (supabase.from as any)("client_fee_payments")
       .select("*, fee:client_fees(amount, patient_name)")
       .in("fee_id", feeIds)
-      .gte("paid_at", periodStart)
-      .lte("paid_at", periodEnd + "T23:59:59")
       .order("paid_at", { ascending: false });
     setPayments((pmts as any) || []);
   }
@@ -212,19 +257,13 @@ export default function DetallePaciente() {
       .select("*")
       .eq("patient_id", patientId)
       .eq("entry_type", "ingreso")
-      .gte("expense_date", periodStart)
-      .lte("expense_date", periodEnd)
       .order("expense_date", { ascending: false });
     setIncomeEntries((data as any) || []);
   }
 
   async function loadInvoices() {
-    const start = tab === "estado-cuenta" ? periodStart : invoiceStart;
-    const end = tab === "estado-cuenta" ? periodEnd : invoiceEnd;
     const { data } = await (supabase.from as any)("patient_invoices")
       .select("*").eq("patient_id", patientId)
-      .gte("invoice_date", start)
-      .lte("invoice_date", end)
       .order("invoice_date", { ascending: false });
     const invs = (data as any) || [];
     if (invs.length) {
@@ -238,11 +277,99 @@ export default function DetallePaciente() {
     setInvoices(invs);
   }
 
+  const todayStr = format(new Date(), "yyyy-MM-dd");
+  const activeStay = stays.find(s => !s.discharged_at) || null;
+  const isPatientActive = stays.length > 0 ? !!activeStay : (patient?.is_active ?? true);
+
+  const periodInvoices = useMemo(() => {
+    const start = tab === "estado-cuenta" ? periodStart : invoiceStart;
+    const end = tab === "estado-cuenta" ? periodEnd : invoiceEnd;
+    return invoices.filter(i => i.invoice_date >= start && i.invoice_date <= end);
+  }, [invoices, tab, periodStart, periodEnd, invoiceStart, invoiceEnd]);
+
+  const periodPayments = useMemo(
+    () => payments.filter(p => (p.paid_at || "").slice(0, 10) >= periodStart && (p.paid_at || "").slice(0, 10) <= periodEnd),
+    [payments, periodStart, periodEnd]
+  );
+
+  const periodIncomeEntries = useMemo(
+    () => incomeEntries.filter(e => e.expense_date >= periodStart && e.expense_date <= periodEnd),
+    [incomeEntries, periodStart, periodEnd]
+  );
+
+  const allTransactions = useMemo(() => {
+    const charges = invoices.map(i => ({ date: i.invoice_date, charge: Number(i.amount || 0), payment: 0 }));
+    const feePayments = payments.map(p => ({ date: (p.paid_at || "").slice(0, 10), charge: 0, payment: Number(p.amount || 0) }));
+    const incomes = incomeEntries.map(e => ({ date: e.expense_date, charge: 0, payment: Number(e.amount || 0) }));
+    return [...charges, ...feePayments, ...incomes].filter(t => !!t.date);
+  }, [invoices, payments, incomeEntries]);
+
+  const balanceBefore = (dateStr: string) =>
+    allTransactions.filter(t => t.date < dateStr).reduce((s, t) => s + t.charge - t.payment, 0);
+
+  const balanceThrough = (dateStr: string) =>
+    allTransactions.filter(t => t.date <= dateStr).reduce((s, t) => s + t.charge - t.payment, 0);
+
+  const currentBalance = useMemo(
+    () => allTransactions.filter(t => t.date <= todayStr).reduce((s, t) => s + t.charge - t.payment, 0),
+    [allTransactions, todayStr]
+  );
+
+  const previousBalance = balanceBefore(periodStart);
+
+  const staySummaries = useMemo(() => {
+    return stays.map((s, index) => {
+      const end = s.discharged_at || todayStr;
+      const opening = allTransactions.filter(t => t.date < s.admitted_at).reduce((x, t) => x + t.charge - t.payment, 0);
+      const period = allTransactions.filter(t => t.date >= s.admitted_at && t.date <= end);
+      const charges = period.reduce((x, t) => x + t.charge, 0);
+      const paymentsTotal = period.reduce((x, t) => x + t.payment, 0);
+      return {
+        stay: s,
+        index: index + 1,
+        opening,
+        charges,
+        payments: paymentsTotal,
+        closing: opening + charges - paymentsTotal,
+        isActive: !s.discharged_at,
+        end,
+      };
+    });
+  }, [stays, allTransactions, todayStr]);
+
+  const gapSummaries = useMemo(() => {
+    const gaps: { from: string; to: string; charges: number; payments: number; balance: number }[] = [];
+    for (let i = 0; i < stays.length - 1; i++) {
+      const currentEnd = stays[i].discharged_at;
+      const nextStart = stays[i + 1].admitted_at;
+      if (!currentEnd || currentEnd >= nextStart) continue;
+      const period = allTransactions.filter(t => t.date > currentEnd && t.date < nextStart);
+      if (period.length === 0) continue;
+      const charges = period.reduce((x, t) => x + t.charge, 0);
+      const paymentsTotal = period.reduce((x, t) => x + t.payment, 0);
+      gaps.push({ from: currentEnd, to: nextStart, charges, payments: paymentsTotal, balance: charges - paymentsTotal });
+    }
+    const lastStay = stays[stays.length - 1];
+    if (lastStay?.discharged_at) {
+      const period = allTransactions.filter(t => t.date > lastStay.discharged_at! && t.date <= todayStr);
+      if (period.length > 0) {
+        const charges = period.reduce((x, t) => x + t.charge, 0);
+        const paymentsTotal = period.reduce((x, t) => x + t.payment, 0);
+        gaps.push({ from: lastStay.discharged_at, to: todayStr, charges, payments: paymentsTotal, balance: charges - paymentsTotal });
+      }
+    }
+    return gaps;
+  }, [stays, allTransactions, todayStr]);
+
+  const readmissionBalance = stayMode === "reingreso" && stayForm.admitted_at
+    ? balanceThrough(stayForm.admitted_at)
+    : 0;
+
   function buildStatementData() {
     if (!patient || !unitId) return null as any;
-    const rows: { date: string; rawDate: string; quantity: number; description: string; charge: number; payment: number }[] = [];
+    const rows: { date: string; rawDate: string; quantity: number; description: string; charge: number; payment: number; unitPrice?: number }[] = [];
     const isNotaVenta = tab === "nota-venta";
-    invoices.forEach(inv => {
+    periodInvoices.forEach(inv => {
       rows.push({
         date: format(parseISO(inv.invoice_date), "dd/MM/yyyy"),
         rawDate: inv.invoice_date,
@@ -254,18 +381,28 @@ export default function DetallePaciente() {
       });
     });
     if (!isNotaVenta) {
-      payments.forEach(p => {
+      if (Math.abs(previousBalance) > 0.005) {
+        rows.push({
+          date: "—",
+          rawDate: "0000-00-00",
+          quantity: 1,
+          description: "SALDO ANTERIOR (estancias previas)",
+          charge: previousBalance > 0 ? previousBalance : 0,
+          payment: previousBalance < 0 ? Math.abs(previousBalance) : 0,
+        });
+      }
+      periodPayments.forEach(p => {
         const d = new Date(p.paid_at);
         rows.push({
           date: format(d, "dd/MM/yyyy"),
-          rawDate: format(d, "yyyy-MM-dd"),
+          rawDate: (p.paid_at || "").slice(0, 10),
           quantity: 1,
           description: `PAGO - ${(p.method || "").toUpperCase()}`,
           charge: 0,
           payment: Number(p.amount),
         });
       });
-      incomeEntries.forEach(e => {
+      periodIncomeEntries.forEach(e => {
         rows.push({
           date: format(parseISO(e.expense_date), "dd/MM/yyyy"),
           rawDate: e.expense_date,
@@ -300,7 +437,7 @@ export default function DetallePaciente() {
       date: new Date(),
       creditLimit: 60000,
       creditAvailable: Math.max(0, 60000 - (totalCharges - totalPayments)),
-      overdueBalance: 0,
+      overdueBalance: !isNotaVenta && previousBalance > 0 ? previousBalance : 0,
       totalBalance: totalCharges - totalPayments,
       rows,
       title: tab === "nota-venta" ? "Nota de Gastos" : "Estado de Cuenta",
@@ -347,6 +484,10 @@ export default function DetallePaciente() {
 
   async function handleNewInvoice() {
     if (!patientId || !unitId || !patient) return;
+    if (!isPatientActive) {
+      toast({ title: "Paciente dado de baja", description: "No se pueden acumular gastos mientras el paciente está de baja. Registra primero el reingreso.", variant: "destructive" });
+      return;
+    }
     if (!invForm.concept.trim() || !invForm.amount || !invForm.invoice_date) { toast({ title: "Completa concepto, monto y fecha", variant: "destructive" }); return; }
     const { error } = await (supabase.from as any)("patient_invoices").insert({
       patient_id: patientId,
@@ -397,6 +538,154 @@ export default function DetallePaciente() {
     loadInvoices();
   }
 
+  const canManageStays = hasRole("admin") || hasRole("dueno") || hasRole("administrativo");
+  const canForceReadmission = hasRole("admin") || hasRole("dueno");
+  const canRegisterPayment = hasRole("admin") || hasRole("dueno") || hasRole("administrativo") || hasRole("asistente_admin");
+
+  function openBajaDialog() {
+    const current = stays.find(s => !s.discharged_at);
+    setStayMode("baja");
+    setEditingStay(current || null);
+    setOverrideBalance(false);
+    setStayForm({
+      admitted_at: current?.admitted_at || (patient?.created_at ? patient.created_at.slice(0, 10) : format(new Date(), "yyyy-MM-dd")),
+      discharged_at: format(new Date(), "yyyy-MM-dd"),
+      discharge_reason: "",
+      notes: "",
+    });
+    setStayDialogOpen(true);
+  }
+
+  function openReadmissionDialog() {
+    setStayMode("reingreso");
+    setEditingStay(null);
+    setOverrideBalance(false);
+    setStayForm({
+      admitted_at: format(new Date(), "yyyy-MM-dd"),
+      discharged_at: "",
+      discharge_reason: "",
+      notes: "",
+    });
+    setStayDialogOpen(true);
+  }
+
+  function openEditStayDialog(stay: PatientStay) {
+    setStayMode("editar");
+    setEditingStay(stay);
+    setOverrideBalance(false);
+    setStayForm({
+      admitted_at: stay.admitted_at,
+      discharged_at: stay.discharged_at || "",
+      discharge_reason: stay.discharge_reason || "",
+      notes: stay.notes || "",
+    });
+    setStayDialogOpen(true);
+  }
+
+  async function handleSaveStay() {
+    if (!patientId) return;
+    if (stayMode !== "baja" && !stayForm.admitted_at) {
+      toast({ title: "Falta la fecha de ingreso", variant: "destructive" });
+      return;
+    }
+    if (stayMode === "baja" && !stayForm.discharged_at) {
+      toast({ title: "Falta la fecha de baja", variant: "destructive" });
+      return;
+    }
+    setSavingStay(true);
+    try {
+      let error: any = null;
+      if (stayMode === "baja") {
+        const res = await (supabase.rpc as any)("register_patient_discharge", {
+          _patient_id: patientId,
+          _discharged_at: stayForm.discharged_at,
+          _reason: stayForm.discharge_reason || null,
+          _notes: stayForm.notes || null,
+        });
+        error = res.error;
+        if (!error) toast({ title: "Baja registrada", description: "El paciente deja de acumular mensualidades y gastos. Su saldo pendiente se conserva." });
+      } else if (stayMode === "reingreso") {
+        const res = await (supabase.rpc as any)("register_patient_readmission", {
+          _patient_id: patientId,
+          _admitted_at: stayForm.admitted_at,
+          _notes: stayForm.notes || null,
+          _override_balance: overrideBalance,
+        });
+        error = res.error;
+        if (!error) toast({ title: "Reingreso registrado", description: "La estancia quedó activa y las cuotas pausadas se reactivaron." });
+      } else if (editingStay) {
+        const res = await (supabase.rpc as any)("update_patient_stay", {
+          _stay_id: editingStay.id,
+          _admitted_at: stayForm.admitted_at,
+          _discharged_at: stayForm.discharged_at || null,
+          _reason: stayForm.discharge_reason || null,
+          _notes: stayForm.notes || null,
+        });
+        error = res.error;
+        if (!error) toast({ title: "Estancia actualizada", description: "Los cortes de estado de cuenta se recalcularon con las nuevas fechas." });
+      }
+      if (error) throw error;
+      setStayDialogOpen(false);
+      await Promise.all([loadPatient(), loadStays()]);
+    } catch (e: any) {
+      toast({ title: "No se pudo guardar la estancia", description: e?.message || "Error desconocido", variant: "destructive" });
+    } finally {
+      setSavingStay(false);
+    }
+  }
+
+  function openPaymentDialog(amount?: number) {
+    setPayForm({
+      amount: amount && amount > 0 ? Number(amount.toFixed(2)) : (currentBalance > 0 ? Number(currentBalance.toFixed(2)) : 0),
+      paid_at: format(new Date(), "yyyy-MM-dd"),
+      method: "transferencia",
+      reference: "",
+      notes: "",
+    });
+    setPayOpen(true);
+  }
+
+  async function handleRegisterPayment() {
+    if (!patientId || !unitId || !patient || !user) return;
+    if (!canRegisterPayment) {
+      toast({ title: "Sin permiso", description: "Tu rol no puede registrar pagos de adeudo.", variant: "destructive" });
+      return;
+    }
+    if (!payForm.amount || payForm.amount <= 0) {
+      toast({ title: "Monto inválido", description: "Ingresa un monto mayor a cero.", variant: "destructive" });
+      return;
+    }
+    if (!payForm.paid_at) {
+      toast({ title: "Falta la fecha del pago", variant: "destructive" });
+      return;
+    }
+    setPaying(true);
+    const payDate = parseISO(payForm.paid_at);
+    const { error } = await (supabase.from as any)("expense_entries").insert({
+      entry_type: "ingreso",
+      description: `Pago de adeudo — ${patient.full_name}`,
+      amount: payForm.amount,
+      category: "Pago de adeudo",
+      notes: payForm.notes || null,
+      operation_date: payForm.paid_at,
+      expense_date: payForm.paid_at,
+      period_year: payDate.getFullYear(),
+      period_month: payDate.getMonth() + 1,
+      patient_id: patientId,
+      patient_name: patient.full_name,
+      health_unit_id: unitId,
+      created_by: user.id,
+    });
+    setPaying(false);
+    if (error) {
+      toast({ title: "Error al registrar el pago", description: error.message, variant: "destructive" });
+      return;
+    }
+    toast({ title: "Pago registrado", description: `Se abonaron ${fmt(payForm.amount)} al estado de cuenta.` });
+    setPayOpen(false);
+    await Promise.all([loadPayments(), loadIncomeEntries()]);
+  }
+
   if (!patient) return (
     <div className="min-h-screen flex items-center justify-center">
       <p className="text-muted-foreground">Cargando...</p>
@@ -406,6 +695,8 @@ export default function DetallePaciente() {
   const totalInvoiced = invoices.reduce((s, i) => s + Number(i.amount), 0);
   const totalPaid = payments.reduce((s, p) => s + Number(p.amount), 0) + incomeEntries.reduce((s, e) => s + Number(e.amount), 0);
   const monthlyFeeNum = parseFloat(patient.monthly_fee) || 0;
+  const lastStay = [...stays].sort((a, b) => b.admitted_at.localeCompare(a.admitted_at))[0] || null;
+  const lastDischarge = lastStay?.discharged_at || null;
 
   return (
     <div className="min-h-screen bg-background">
@@ -417,7 +708,12 @@ export default function DetallePaciente() {
             </Button>
             <img src={synapsiaIcon} alt="" className="w-9 h-9" />
             <div>
-              <h1 className="text-lg font-bold">{patient.full_name}</h1>
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-bold">{patient.full_name}</h1>
+                <Badge variant={isPatientActive ? "secondary" : "outline"} className={isPatientActive ? "bg-green-100 text-green-800" : "bg-amber-100 text-amber-800"}>
+                  {isPatientActive ? "Activo" : "Baja"}
+                </Badge>
+              </div>
               <p className="text-xs text-muted-foreground">{user?.email}</p>
             </div>
           </div>
@@ -429,9 +725,40 @@ export default function DetallePaciente() {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        {!isPatientActive && (
+          <Card className="mb-4 border-amber-300 bg-amber-50">
+            <CardContent className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <PauseCircle className="w-5 h-5 text-amber-700 mt-0.5 shrink-0" />
+                <div>
+                  <p className="text-sm font-semibold text-amber-900">
+                    Paciente dado de baja{lastDischarge ? ` el ${format(parseISO(lastDischarge), "PP", { locale: es })}` : ""}
+                  </p>
+                  <p className="text-xs text-amber-800">
+                    No acumula mensualidades ni gastos. Saldo pendiente: <strong>{fmt(currentBalance)}</strong>.
+                    {" "}Debe cubrirse antes de registrar un reingreso.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-2 shrink-0">
+                {currentBalance > 0 && canRegisterPayment && (
+                  <Button size="sm" variant="outline" onClick={() => openPaymentDialog()}>
+                    <DollarSign className="w-4 h-4 mr-1" /> Registrar pago
+                  </Button>
+                )}
+                {canForceReadmission && (
+                  <Button size="sm" onClick={openReadmissionDialog}>
+                    <RotateCcw className="w-4 h-4 mr-1" /> Reingreso
+                  </Button>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+        )}
         <Tabs value={tab} onValueChange={setTab}>
           <TabsList className="mb-6">
             <TabsTrigger value="resumen"><UserCheck className="w-4 h-4 mr-1" />Resumen</TabsTrigger>
+            <TabsTrigger value="estancias"><DoorOpen className="w-4 h-4 mr-1" />Estancias</TabsTrigger>
             <TabsTrigger value="estado-cuenta"><DollarSign className="w-4 h-4 mr-1" />Estado de cuenta</TabsTrigger>
             <TabsTrigger value="nota-venta"><Receipt className="w-4 h-4 mr-1" />Nota de gastos</TabsTrigger>
             <TabsTrigger value="historial"><History className="w-4 h-4 mr-1" />Historial</TabsTrigger>
@@ -460,6 +787,20 @@ export default function DetallePaciente() {
                       <div><span className="text-muted-foreground">Tipo estancia:</span><p>{patient.tipo_estancia || "—"}</p></div>
                       <div><span className="text-muted-foreground">Tipo pago:</span><p>{patient.tipo_pago || "—"}</p></div>
                       <div className="sm:col-span-2"><span className="text-muted-foreground">Paga:</span><p className="font-medium">{patient.paga || "—"}</p></div>
+                      <div>
+                        <span className="text-muted-foreground">Estancia actual:</span>
+                        <p className="font-medium">
+                          {activeStay
+                            ? `Activa desde ${format(parseISO(activeStay.admitted_at), "PP", { locale: es })}`
+                            : lastDischarge
+                              ? `Baja desde ${format(parseISO(lastDischarge), "PP", { locale: es })}`
+                              : "Sin estancia registrada"}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="text-muted-foreground">Saldo pendiente:</span>
+                        <p className={`font-bold ${currentBalance > 0.005 ? "text-red-700" : "text-green-700"}`}>{fmt(currentBalance)}</p>
+                      </div>
                     </div>
                   </CardContent>
                 </Card>
@@ -486,7 +827,7 @@ export default function DetallePaciente() {
                 {/* Indicadores rápidos */}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                   <Card><CardContent className="py-4"><p className="text-xs text-muted-foreground">Mensualidad</p><p className="text-xl font-bold text-green-700">${monthlyFeeNum.toLocaleString()}</p></CardContent></Card>
-                  <Card><CardContent className="py-4"><p className="text-xs text-muted-foreground">Pagado {new Date().getFullYear()}</p><p className="text-xl font-bold">${totalPaid.toLocaleString()}</p></CardContent></Card>
+                  <Card><CardContent className="py-4"><p className="text-xs text-muted-foreground">Pagado histórico</p><p className="text-xl font-bold">${totalPaid.toLocaleString()}</p></CardContent></Card>
                   <Card><CardContent className="py-4"><p className="text-xs text-muted-foreground">Facturado extra</p><p className="text-xl font-bold text-amber-700">${totalInvoiced.toLocaleString()}</p></CardContent></Card>
                   <Card><CardContent className="py-4"><p className="text-xs text-muted-foreground">Gastos extras</p><p className="text-xl font-bold">{invoices.length}</p></CardContent></Card>
                 </div>
@@ -540,6 +881,146 @@ export default function DetallePaciente() {
             )}
           </TabsContent>
 
+          {/* === ESTANCIAS / BAJAS Y REINGRESOS === */}
+          <TabsContent value="estancias">
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-semibold flex items-center gap-2"><DoorOpen className="w-5 h-5" /> Bajas y reingresos</h3>
+                  <p className="text-sm text-muted-foreground">Corrige las fechas de ingreso y baja; los cortes de estado de cuenta se recalculan.</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {currentBalance > 0 && canRegisterPayment && (
+                    <Button variant="outline" onClick={() => openPaymentDialog()}>
+                      <DollarSign className="w-4 h-4 mr-1" /> Registrar pago de adeudo
+                    </Button>
+                  )}
+                  {canManageStays && isPatientActive && (
+                    <Button variant="destructive" onClick={openBajaDialog}>
+                      <DoorClosed className="w-4 h-4 mr-1" /> Registrar baja
+                    </Button>
+                  )}
+                  {canForceReadmission && !isPatientActive && (
+                    <Button onClick={openReadmissionDialog}>
+                      <RotateCcw className="w-4 h-4 mr-1" /> Registrar reingreso
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <Card className="border-blue-200 bg-blue-50/50">
+                <CardContent className="py-3">
+                  <p className="text-sm font-medium text-blue-900">Cómo se calcula la cuenta</p>
+                  <p className="text-xs text-blue-800 mt-1">
+                    Mientras el paciente está de baja no se acumulan mensualidades ni gastos. El saldo pendiente
+                    de las estancias anteriores se conserva y debe cubrirse antes de autorizar un reingreso.
+                  </p>
+                  <p className="text-xs text-blue-800 mt-1">
+                    Mensualidad pactada: <strong>{fmt(monthlyFeeNum)}</strong>{" — "}
+                    {isPatientActive ? "activa y acumulándose." : "pausada por la baja."}
+                  </p>
+                </CardContent>
+              </Card>
+
+              {staysError && (
+                <Card className="border-red-300 bg-red-50">
+                  <CardContent className="py-3 text-sm text-red-900">
+                    <p className="font-semibold">No se pudo cargar el historial de estancias.</p>
+                    <p className="text-xs mt-1">{staysError}</p>
+                    <p className="text-xs mt-1">Verifica que la migración <code>20261201000001_create_patient_stays.sql</code> esté aplicada en Supabase.</p>
+                  </CardContent>
+                </Card>
+              )}
+
+              {stays.length === 0 && !staysError && (
+                <Card>
+                  <CardContent className="py-8 text-center text-sm text-muted-foreground">
+                    Aún no hay estancias registradas para este paciente.
+                  </CardContent>
+                </Card>
+              )}
+
+              {staySummaries.map(({ stay, index, opening, charges, payments: paid, closing, isActive }) => (
+                <Card key={stay.id} className={isActive ? "border-green-300" : ""}>
+                  <CardHeader className="pb-2 flex flex-row items-start justify-between gap-2">
+                    <div>
+                      <CardTitle className="text-base flex items-center gap-2">
+                        Estancia #{index}
+                        <Badge variant={isActive ? "secondary" : "outline"} className={isActive ? "bg-green-100 text-green-800" : "bg-amber-100 text-amber-800"}>
+                          {isActive ? "Activa" : "Baja"}
+                        </Badge>
+                      </CardTitle>
+                      <CardDescription>
+                        {format(parseISO(stay.admitted_at), "PP", { locale: es })}
+                        {" — "}
+                        {isActive ? "actualidad" : (stay.discharged_at ? format(parseISO(stay.discharged_at), "PP", { locale: es }) : "—")}
+                      </CardDescription>
+                    </div>
+                    {canManageStays && (
+                      <Button size="sm" variant="outline" onClick={() => openEditStayDialog(stay)}>
+                        <Pencil className="w-3.5 h-3.5 mr-1" /> Editar fechas
+                      </Button>
+                    )}
+                  </CardHeader>
+                  <CardContent>
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+                      <div>
+                        <p className="text-xs text-muted-foreground">Saldo inicial</p>
+                        <p className={`font-semibold ${opening > 0.005 ? "text-red-700" : opening < -0.005 ? "text-green-700" : ""}`}>{fmt(opening)}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-muted-foreground">Cargos del periodo</p>
+                        <p className="font-semibold text-amber-700">{fmt(charges)}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-muted-foreground">Pagos del periodo</p>
+                        <p className="font-semibold text-green-700">{fmt(paid)}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-muted-foreground">Saldo al cierre</p>
+                        <p className={`font-bold ${closing > 0.005 ? "text-red-700" : "text-green-700"}`}>{fmt(closing)}</p>
+                      </div>
+                    </div>
+                    {(stay.discharge_reason || stay.notes) && (
+                      <div className="mt-3 text-xs text-muted-foreground space-y-1">
+                        {stay.discharge_reason && <p><span className="font-medium text-foreground">Motivo de baja:</span> {stay.discharge_reason}</p>}
+                        {stay.notes && <p><span className="font-medium text-foreground">Notas:</span> {stay.notes}</p>}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              ))}
+
+              {gapSummaries.map((gap, i) => (
+                <Card key={`gap-${i}`} className="border-amber-300 bg-amber-50/40">
+                  <CardHeader className="pb-2">
+                    <CardTitle className="text-sm flex items-center gap-2 text-amber-900">
+                      <AlertCircle className="w-4 h-4" /> Periodo sin estancia (baja)
+                    </CardTitle>
+                    <CardDescription>
+                      {format(parseISO(gap.from), "PP", { locale: es })} — {format(parseISO(gap.to), "PP", { locale: es })}
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="text-sm text-amber-900">
+                    Hay movimientos registrados durante la baja: cargos {fmt(gap.charges)} y pagos {fmt(gap.payments)}.
+                    Saldo del periodo: <strong>{fmt(gap.balance)}</strong>.
+                  </CardContent>
+                </Card>
+              ))}
+
+              {!isPatientActive && currentBalance > 0.005 && (
+                <Card className="border-red-300 bg-red-50">
+                  <CardContent className="py-3 text-sm text-red-900">
+                    <p className="font-semibold">Adeudo pendiente: {fmt(currentBalance)}</p>
+                    <p className="text-xs mt-1">
+                      Este saldo no desaparece con la baja. Es requisito cubrirlo para autorizar el reingreso.
+                    </p>
+                  </CardContent>
+                </Card>
+              )}
+            </div>
+          </TabsContent>
+
           {/* === ESTADO DE CUENTA === */}
           <TabsContent value="estado-cuenta">
             <div className="flex items-center justify-between mb-2">
@@ -570,6 +1051,38 @@ export default function DetallePaciente() {
                 </Button>
               </div>
             </div>
+            <Card className="mb-4">
+              <CardContent className="py-3">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+                  <div>
+                    <p className="text-xs text-muted-foreground">Saldo anterior al periodo</p>
+                    <p className={`font-bold ${previousBalance > 0.005 ? "text-red-700" : previousBalance < -0.005 ? "text-green-700" : ""}`}>{fmt(previousBalance)}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Cargos del periodo</p>
+                    <p className="font-semibold text-amber-700">{fmt(periodInvoices.reduce((s, i) => s + Number(i.amount), 0))}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Pagos del periodo</p>
+                    <p className="font-semibold text-green-700">
+                      {fmt(
+                        periodPayments.reduce((s, p) => s + Number(p.amount), 0) +
+                        periodIncomeEntries.reduce((s, e) => s + Number(e.amount), 0)
+                      )}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Saldo total a la fecha</p>
+                    <p className={`font-bold ${currentBalance > 0.005 ? "text-red-700" : "text-green-700"}`}>{fmt(currentBalance)}</p>
+                  </div>
+                </div>
+                {previousBalance > 0.005 && (
+                  <p className="text-xs text-amber-700 mt-2">
+                    El saldo anterior corresponde a estancias previas y se incluye en el estado de cuenta y en el PDF.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
             <Card>
               <CardHeader>
                 <CardTitle className="text-sm flex items-center gap-2">
@@ -577,7 +1090,7 @@ export default function DetallePaciente() {
                 </CardTitle>
               </CardHeader>
               <CardContent className="p-0">
-                {payments.length === 0 ? (
+                {periodPayments.length === 0 ? (
                   <CardContent className="text-center text-muted-foreground py-8">Sin pagos registrados en el período.</CardContent>
                 ) : (
                   <div className="overflow-x-auto">
@@ -591,7 +1104,7 @@ export default function DetallePaciente() {
                         </tr>
                       </thead>
                       <tbody>
-                        {payments.map(p => (
+                        {periodPayments.map(p => (
                           <tr key={p.id} className="border-b last:border-0 hover:bg-muted/50">
                             <td className="px-4 py-2">{format(new Date(p.paid_at), "PP", { locale: es })}</td>
                             <td className="px-4 py-2 capitalize">{p.method || "—"}</td>
@@ -612,7 +1125,7 @@ export default function DetallePaciente() {
                 </CardTitle>
               </CardHeader>
               <CardContent className="p-0">
-                {invoices.length === 0 ? (
+                {periodInvoices.length === 0 ? (
                   <CardContent className="text-center text-muted-foreground py-8">Sin gastos registrados en el período.</CardContent>
                 ) : (
                   <div className="overflow-x-auto">
@@ -626,7 +1139,7 @@ export default function DetallePaciente() {
                         </tr>
                       </thead>
                       <tbody>
-                        {invoices.map(inv => (
+                        {periodInvoices.map(inv => (
                           <tr key={inv.id} className="border-b last:border-0 hover:bg-muted/50">
                             <td className="px-4 py-2">{format(parseISO(inv.invoice_date), "PP", { locale: es })}</td>
                             <td className="px-4 py-2 text-xs">{inv.concept || "—"}</td>
@@ -647,7 +1160,7 @@ export default function DetallePaciente() {
                 </CardTitle>
               </CardHeader>
               <CardContent className="p-0">
-                {incomeEntries.length === 0 ? (
+                {periodIncomeEntries.length === 0 ? (
                   <CardContent className="text-center text-muted-foreground py-8">Sin ingresos asignados en el período.</CardContent>
                 ) : (
                   <div className="overflow-x-auto">
@@ -661,7 +1174,7 @@ export default function DetallePaciente() {
                         </tr>
                       </thead>
                       <tbody>
-                        {incomeEntries.map(e => (
+                        {periodIncomeEntries.map(e => (
                           <tr key={e.id} className="border-b last:border-0 hover:bg-muted/50">
                             <td className="px-4 py-2">{format(parseISO(e.expense_date), "PP", { locale: es })}</td>
                             <td className="px-4 py-2 text-xs">{e.description || "—"}</td>
@@ -692,11 +1205,20 @@ export default function DetallePaciente() {
                   <Button variant="outline" size="sm" onClick={() => downloadStatementPDF(buildStatementData())}>
                     <FileText className="w-4 h-4 mr-1" /> PDF
                   </Button>
-                  {(hasRole("admin") || hasRole("dueno") || hasRole("administrativo") || hasRole("asistente_admin")) && (
+                  {isPatientActive && (hasRole("admin") || hasRole("dueno") || hasRole("administrativo") || hasRole("asistente_admin")) && (
                     <Button onClick={() => { setEditingInvoice(null); setNewInvoiceOpen(true); }}><Plus className="w-4 h-4 mr-1" /> Agregar gasto</Button>
                   )}
                 </div>
               </div>
+
+              {!isPatientActive && (
+                <Card className="border-amber-300 bg-amber-50">
+                  <CardContent className="py-3 text-sm text-amber-900 flex items-center gap-2">
+                    <PauseCircle className="w-4 h-4" />
+                    Paciente dado de baja: no se acumulan nuevos gastos ni mensualidades. Registra el reingreso para continuar.
+                  </CardContent>
+                </Card>
+              )}
 
               {/* Filtro de fecha */}
               <div className="flex items-center gap-3">
@@ -719,7 +1241,7 @@ export default function DetallePaciente() {
               </div>
 
               {/* Mensualidad sugerida */}
-              {patient?.monthly_fee && !newInvoiceOpen && (
+              {isPatientActive && patient?.monthly_fee && !newInvoiceOpen && (
                 <Card className="border-teal-200 bg-teal-50/40">
                   <CardContent className="py-3 flex items-center justify-between">
                     <div>
@@ -763,7 +1285,7 @@ export default function DetallePaciente() {
                         <Label>Servicio</Label>
                         <Select value={invForm.concept} onValueChange={v => {
                           const sp = servicePrices.find(p => p.id === v);
-                          if (sp) setInvForm({ concept: sp.concept, amount: sp.price });
+                          if (sp) setInvForm(prev => ({ ...prev, concept: sp.concept, unit_price: Number(sp.price), amount: Number(sp.price) * prev.quantity }));
                         }}>
                           <SelectTrigger><SelectValue placeholder="Seleccionar servicio..." /></SelectTrigger>
                           <SelectContent>
@@ -884,10 +1406,10 @@ export default function DetallePaciente() {
               <Card>
                 <CardHeader>
                   <CardTitle className="text-base">Gastos registrados</CardTitle>
-                  <CardDescription>Total: ${totalInvoiced.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</CardDescription>
+                  <CardDescription>Total: ${periodInvoices.reduce((s, i) => s + Number(i.amount), 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</CardDescription>
                 </CardHeader>
                 <CardContent className="p-0">
-                  {invoices.length === 0 ? (
+                  {periodInvoices.length === 0 ? (
                     <CardContent className="text-center text-muted-foreground py-8">Sin gastos extras registrados.</CardContent>
                   ) : (
                     <div className="overflow-x-auto">
@@ -910,7 +1432,7 @@ export default function DetallePaciente() {
                           </tr>
                         </thead>
                         <tbody>
-                          {invoices.map(inv => (
+                          {periodInvoices.map(inv => (
                             <tr key={inv.id} className="border-b last:border-0 hover:bg-muted/50">
                               <td className="px-4 py-2">{format(parseISO(inv.invoice_date), "PP", { locale: es })}</td>
                               <td className="px-4 py-2 text-xs">{inv.concept || "—"}</td>
@@ -1020,6 +1542,134 @@ export default function DetallePaciente() {
           </TabsContent>
         </Tabs>
       </main>
+
+      {/* === DIALOG: BAJA / REINGRESO / EDITAR ESTANCIA === */}
+      <Dialog open={stayDialogOpen} onOpenChange={setStayDialogOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              {stayMode === "baja" ? "Registrar baja del paciente" : stayMode === "reingreso" ? "Registrar reingreso" : "Editar estancia"}
+            </DialogTitle>
+            <DialogDescription>
+              {stayMode === "baja"
+                ? "La baja detiene la acumulación de mensualidades y gastos. El saldo pendiente se conserva y deberá cubrirse antes de un reingreso."
+                : stayMode === "reingreso"
+                  ? "Al registrar el reingreso la estancia vuelve a estar activa y se reactivan las cuotas pausadas por la baja."
+                  : "Corrige las fechas de la estancia. Los cortes de estado de cuenta se recalculan automáticamente."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            {(stayMode === "reingreso" || stayMode === "editar") && (
+              <div className="space-y-2">
+                <Label>Fecha de ingreso *</Label>
+                <Input type="date" value={stayForm.admitted_at} onChange={e => setStayForm({ ...stayForm, admitted_at: e.target.value })} />
+              </div>
+            )}
+            {stayMode === "baja" && (
+              <div className="space-y-2">
+                <Label>Fecha de ingreso (referencia)</Label>
+                <Input type="date" value={stayForm.admitted_at} disabled />
+              </div>
+            )}
+            {stayMode !== "reingreso" && (
+              <div className="space-y-2">
+                <Label>Fecha de baja {stayMode === "editar" ? "(vacía = estancia activa)" : "*"}</Label>
+                <Input type="date" value={stayForm.discharged_at} onChange={e => setStayForm({ ...stayForm, discharged_at: e.target.value })} />
+              </div>
+            )}
+
+            {stayMode === "reingreso" && (
+              <div className={`rounded-lg border p-3 text-sm ${readmissionBalance > 0.005 ? "border-red-300 bg-red-50 text-red-900" : "border-green-300 bg-green-50 text-green-900"}`}>
+                <p className="font-semibold">Adeudo al reingreso: {fmt(readmissionBalance)}</p>
+                <p className="text-xs mt-1">
+                  {readmissionBalance > 0.005
+                    ? "El paciente tiene un saldo pendiente de estancias anteriores. Debe cubrirlo antes del reingreso."
+                    : "El paciente no tiene adeudo pendiente al día del reingreso."}
+                </p>
+                {readmissionBalance > 0.005 && canForceReadmission && (
+                  <label className="flex items-start gap-2 mt-2 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={overrideBalance}
+                      onChange={e => setOverrideBalance(e.target.checked)}
+                    />
+                    <span>Autorizar el reingreso con adeudo pendiente (queda registrado en las notas).</span>
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <Label>Motivo de baja</Label>
+              <Input
+                value={stayForm.discharge_reason}
+                onChange={e => setStayForm({ ...stayForm, discharge_reason: e.target.value })}
+                placeholder="Alta médica, decisión familiar, administrativa..."
+              />
+            </div>
+            <div className="space-y-2">
+              <Label>Notas</Label>
+              <Textarea rows={3} value={stayForm.notes} onChange={e => setStayForm({ ...stayForm, notes: e.target.value })} />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setStayDialogOpen(false)}>Cancelar</Button>
+            <Button onClick={handleSaveStay} disabled={savingStay}>
+              {savingStay ? "Guardando..." : stayMode === "baja" ? "Registrar baja" : stayMode === "reingreso" ? "Registrar reingreso" : "Guardar cambios"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* === DIALOG: PAGO DE ADEUDO === */}
+      <Dialog open={payOpen} onOpenChange={setPayOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Registrar pago de adeudo</DialogTitle>
+            <DialogDescription>
+              Se registrará como ingreso del paciente y se reflejará en su estado de cuenta y en el corte de estancias.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-2">
+              <Label>Monto *</Label>
+              <Input type="number" min="0" step="0.01" value={payForm.amount || ""} onChange={e => setPayForm({ ...payForm, amount: parseFloat(e.target.value) || 0 })} />
+            </div>
+            <div className="space-y-2">
+              <Label>Fecha</Label>
+              <Input type="date" value={payForm.paid_at} onChange={e => setPayForm({ ...payForm, paid_at: e.target.value })} />
+            </div>
+            <div className="space-y-2">
+              <Label>Método</Label>
+              <Select value={payForm.method} onValueChange={v => setPayForm({ ...payForm, method: v })}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="efectivo">Efectivo</SelectItem>
+                  <SelectItem value="transferencia">Transferencia</SelectItem>
+                  <SelectItem value="tarjeta">Tarjeta</SelectItem>
+                  <SelectItem value="cheque">Cheque</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label>Referencia</Label>
+              <Input value={payForm.reference} onChange={e => setPayForm({ ...payForm, reference: e.target.value })} />
+            </div>
+            <div className="space-y-2">
+              <Label>Notas</Label>
+              <Textarea rows={2} value={payForm.notes} onChange={e => setPayForm({ ...payForm, notes: e.target.value })} />
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Saldo actual: <strong>{fmt(currentBalance)}</strong>. Después del pago: <strong>{fmt(currentBalance - (payForm.amount || 0))}</strong>.
+            </p>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPayOpen(false)}>Cancelar</Button>
+            <Button onClick={handleRegisterPayment} disabled={paying}>{paying ? "Registrando..." : "Registrar pago"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <PinPrompt
         open={pinOpen}

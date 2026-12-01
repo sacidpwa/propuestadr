@@ -9,7 +9,8 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ArrowLeft, LogOut, Save, Search, UserPlus, Pencil, Phone, Mail, Cake, MapPin, Users, ShieldAlert, DollarSign, Calendar, ExternalLink, Trash2 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { ArrowLeft, LogOut, Save, Search, UserPlus, Pencil, Phone, Mail, Cake, MapPin, Users, ShieldAlert, DollarSign, Calendar, ExternalLink, Trash2, DoorOpen } from "lucide-react";
 import synapsiaIcon from "@/assets/synapsia-icon.svg";
 import NavigationDropdown from "@/components/synapsia/NavigationDropdown";
 import { toast } from "@/hooks/use-toast";
@@ -19,6 +20,7 @@ import { es } from "date-fns/locale";
 interface Patient {
   id: string; full_name: string; phone: string | null; email: string | null;
   date_of_birth: string | null; notes: string | null; health_unit_id: string | null;
+  is_active: boolean;
 }
 
 export default function RegistroPaciente() {
@@ -52,7 +54,7 @@ export default function RegistroPaciente() {
   async function loadPatients() {
     if (!unitId) return;
     const { data } = await (supabase.from as any)("patients")
-      .select("id, full_name, phone, email, date_of_birth, notes, health_unit_id")
+      .select("id, full_name, phone, email, date_of_birth, notes, health_unit_id, is_active")
       .eq("health_unit_id", unitId).order("full_name");
     setPatients((data as any) || []);
   }
@@ -315,13 +317,26 @@ export default function RegistroPaciente() {
                     {filtered.map(p => (
                       <div key={p.id} className="flex items-center justify-between p-3 rounded-lg border hover:bg-accent/50">
                         <div className="flex-1 cursor-pointer" onClick={() => navigate(`/synapsia/unidades/${unitId}/paciente/${p.id}`)}>
-                          <p className="font-medium">{p.full_name}</p>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="font-medium">{p.full_name}</p>
+                            <Badge variant={p.is_active ? "secondary" : "outline"} className={p.is_active ? "bg-green-100 text-green-800" : "bg-amber-100 text-amber-800"}>
+                              {p.is_active ? "Activo" : "Baja"}
+                            </Badge>
+                          </div>
                           <p className="text-xs text-muted-foreground">
                             {p.phone && <><Phone className="w-3 h-3 inline mr-1" />{p.phone} </>}
                             {p.date_of_birth && <><Cake className="w-3 h-3 inline mr-1" />{format(parseISO(p.date_of_birth), "PP", { locale: es })}</>}
                           </p>
                         </div>
                         <div className="flex items-center gap-1 ml-3">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => navigate(`/synapsia/unidades/${unitId}/paciente/${p.id}?tab=estancias`)}
+                            title="Bajas y reingresos"
+                          >
+                            <DoorOpen className="w-3.5 h-3.5 mr-1" /> Estancia
+                          </Button>
                           {canReactivate && (
                             <Button variant="outline" size="sm" onClick={() => handleDelete(p.id)} className="text-destructive" title="Eliminar permanentemente">
                               <Trash2 className="w-3.5 h-3.5" />
